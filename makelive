@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""
+makelive: tiny ngrok-like client using reverse SSH.
+Usage: makelive <local_port>
+Reads config from .env (see .env.client.example).
+"""
+import os
+import sys
+import time
+import uuid
+import shlex
+import signal
+import threading
+import subprocess
+from typing import Optional
+
+try:
+    import requests
+except Exception:
+    print("Please 'pip install requests' first.", file=sys.stderr)
+    sys.exit(2)
+
+
+
+
+
+def resource_path(relative_path):
+    """ Get absolute path to resource, works for dev and for PyInstaller """
+    if getattr(sys, 'frozen', False):  # running as exe
+        base_path = sys._MEIPASS
+    else:  # running as script
+        base_path = os.path.abspath(".")
+    return os.path.join(base_path, relative_path)
+
+dotenv_path = resource_path(".env")
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv(dotenv_path)
+except Exception:
+    pass
+
+SERVER_URL = os.getenv("TUNNEL_SERVER_URL", "http://localhost:5001")
+AUTH_TOKEN = os.getenv("TUNNEL_AUTH_TOKEN", "changeme")
+SSH_HOST = os.getenv("SSH_HOST", "localhost")
+SSH_USER = os.getenv("SSH_USER", "ubuntu")
+SSH_PORT = int(os.getenv("SSH_PORT", "22"))
+SSH_OPTS = os.getenv("SSH_OPTS", "-o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null")
+
+HEADERS = {"Authorization": f"Bearer {AUTH_TOKEN}"}
+
+client_id = f"{os.uname().nodename}-{uuid.uuid4().hex[:8]}"
+alloc_port: Optional[int] = None
+public_url: Optional[str] = None
+ssh_proc: Optional[subprocess.Popen] = None
+stop_event = threading.Event()
+
+def api_post(path: str, json_body: dict):
+    url = f"{SERVER_URL.rstrip('/')}{path}"
+    r = requests.post(url, json=json_body, headers=HEADERS, timeout=10)
+    r.raise_for_status()
+    return r.json()
+
+def allocate_port():
+    global alloc_port, public_url
+    data = api_post("/allocate", {"client_id": client_id})
+    alloc_port = int(data["port"])
+    public_url = data["url"]
+
+def heartbeat_loop():
+    while not stop_event.is_set():
+        try:
+            if alloc_port is not None:
+                api_post("/heartbeat", {"port": alloc_port, "client_id": client_id})
+        except Exception as e:
+            print(f"[heartbeat] {e}")
+        stop_event.wait(15)
+
+def release_port():
+    if alloc_port is None:
+        return
+    try:
+        api_post("/release", {"port": alloc_port, "client_id": client_id})
+    except Exception as e:
+        print(f"[release] {e}")
+
+def start_ssh(local_port: int):
+    global ssh_proc
+    tunnelkeypath = resource_path("tunneluser.key")
+    # Force public bind on server: 0.0.0.0:port requires GatewayPorts=clientspecified on server
+    remote_binding = f"0.0.0.0:{alloc_port}:localhost:{local_port}"
+    ssh_cmd = ["ssh","-i",tunnelkeypath ,"-N", "-T", "-p", str(SSH_PORT), "-R", remote_binding, f"{SSH_USER}@{SSH_HOST}"]
+    extra = shlex.split(SSH_OPTS)
+    ssh_cmd[1:1] = extra  # insert after 'ssh'
+
+    print("\n=== Tunnel Online ===")
+    print(f" Local  : http://localhost:{local_port}")
+    print(f" Public : {public_url}")
+    print(f" Remote : {SSH_HOST}:{alloc_port}  (via SSH reverse forward)")
+    print(" Press Ctrl+C to stop\n")
+
+    ssh_proc = subprocess.Popen(ssh_cmd)
+    return ssh_proc
+
+def monitor_ssh(local_port: int):
+    global ssh_proc
+    backoff = 2
+    while not stop_event.is_set():
+        if ssh_proc is None:
+            start_ssh(local_port)
+        ret = ssh_proc.wait()
+        if stop_event.is_set():
+            break
+        print(f"[ssh] exited with {ret}, restarting in {backoff}s...")
+        time.sleep(backoff)
+        backoff = min(30, backoff * 2)
+        ssh_proc = None
+        # verify allocation; if lost, re-allocate
+        try:
+            api_post("/heartbeat", {"port": alloc_port, "client_id": client_id})
+        except Exception:
+            print("[ssh] allocation lost on server; requesting new port")
+            allocate_port()
+
+def handle_stop(signum, frame):
+    stop_event.set()
+    try:
+        if ssh_proc and ssh_proc.poll() is None:
+            ssh_proc.terminate()
+            try:
+                ssh_proc.wait(timeout=5)
+            except Exception:
+                ssh_proc.kill()
+    except Exception:
+        pass
+    release_port()
+    print("\nTunnel closed. Bye.")
+    sys.exit(0)
+
+def main():
+    if len(sys.argv) != 2:
+        print("Usage: makelive <local_port>", file=sys.stderr)
+        sys.exit(1)
+    local_port = int(sys.argv[1])
+
+    allocate_port()
+    threading.Thread(target=heartbeat_loop, daemon=True).start()
+
+    signal.signal(signal.SIGINT, handle_stop)
+    signal.signal(signal.SIGTERM, handle_stop)
+
+    monitor_ssh(local_port)
+
+if __name__ == "__main__":
+    main()

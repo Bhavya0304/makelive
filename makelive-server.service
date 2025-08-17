@@ -1,0 +1,16 @@
+# /etc/systemd/system/makelive-server.service
+[Unit]
+Description=makelive tunnel allocation server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=www-data
+WorkingDirectory=/opt/makelive
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /opt/makelive/server.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
