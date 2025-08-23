@@ -13,6 +13,7 @@ import signal
 import threading
 import subprocess
 from typing import Optional
+import platform
 
 try:
     import requests
@@ -49,7 +50,7 @@ SSH_OPTS = os.getenv("SSH_OPTS", "-o ServerAliveInterval=15 -o ServerAliveCountM
 
 HEADERS = {"Authorization": f"Bearer {AUTH_TOKEN}"}
 
-client_id = f"{os.uname().nodename}-{uuid.uuid4().hex[:8]}"
+client_id = f"{platform.uname().node}-{uuid.uuid4().hex[:8]}"
 alloc_port: Optional[int] = None
 public_url: Optional[str] = None
 ssh_proc: Optional[subprocess.Popen] = None
